@@ -1,3 +1,4 @@
+mod auth;
 mod banner;
 mod config;
 mod handlers;
