@@ -26,6 +26,12 @@ pub(crate) struct Config {
     pub(crate) range: bool,
     pub(crate) cert: Option<PathBuf>,
     pub(crate) certpass: Option<String>,
+    /// `-T`: serve HTTPS with a certificate from this machine's local CA.
+    pub(crate) trust: bool,
+    /// `--untrust`: remove the local CA, then exit.
+    pub(crate) untrust: bool,
+    /// Filled in by `main` once the local CA is ready, for the banner.
+    pub(crate) local_ca: Option<LocalCaStatus>,
     pub(crate) cors: bool,
     pub(crate) coop: bool,
     pub(crate) coep: bool,
@@ -41,6 +47,33 @@ pub(crate) struct Config {
     pub(crate) base_url: String,
     /// Signed-in browser sessions for `-a`; shared by all requests.
     pub(crate) sessions: Arc<Sessions>,
+}
+
+impl Config {
+    pub(crate) fn is_https(&self) -> bool {
+        self.cert.is_some() || self.trust
+    }
+}
+
+/// How far browsers on this machine trust the `-T` certificate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "tls"), allow(dead_code))]
+pub(crate) enum TrustState {
+    /// Already in this machine's trusted certificates.
+    Trusted,
+    /// Added on this run.
+    Added,
+    /// Could not be added; the reason is shown in the banner.
+    Failed(String),
+}
+
+#[derive(Clone)]
+#[cfg_attr(not(feature = "tls"), allow(dead_code))]
+pub(crate) struct LocalCaStatus {
+    pub(crate) trust: TrustState,
+    pub(crate) ca_path: PathBuf,
+    /// Network addresses outside the CA's Name Constraints, left out of the certificate.
+    pub(crate) uncovered: Vec<IpAddr>,
 }
 
 #[derive(Clone)]
@@ -203,6 +236,7 @@ pub(crate) fn build_cli() -> Command {
                 .long("cert")
                 .value_name("FILE")
                 .value_parser(clap::builder::ValueParser::new(parse_existing_file))
+                .conflicts_with("trust")
                 .help_heading(HEADING_HTTPS)
                 .help("Serve over HTTPS with this certificate (PKCS#12 / .p12)"),
         )
@@ -212,6 +246,22 @@ pub(crate) fn build_cli() -> Command {
                 .value_name("PASSWORD")
                 .help_heading(HEADING_HTTPS)
                 .help("Password for the certificate file"),
+        )
+        .arg(
+            Arg::new("trust")
+                .short('T')
+                .long("trust")
+                .action(ArgAction::SetTrue)
+                .help_heading(HEADING_HTTPS)
+                .help("Serve over HTTPS with a certificate this machine trusts: creates a local certificate authority once and adds it to this machine's trusted certificates"),
+        )
+        .arg(
+            Arg::new("untrust")
+                .long("untrust")
+                .action(ArgAction::SetTrue)
+                .conflicts_with_all(["trust", "cert"])
+                .help_heading(HEADING_HTTPS)
+                .help("Remove the local certificate authority created by --trust, then exit"),
         )
         // Response headers
         .arg(
@@ -347,6 +397,9 @@ pub(crate) fn build_config(matches: clap::ArgMatches) -> Result<Config, String> 
         range: !matches.get_flag("norange"),
         cert: matches.get_one::<PathBuf>("cert").cloned(),
         certpass: matches.get_one::<String>("certpass").cloned(),
+        trust: matches.get_flag("trust"),
+        untrust: matches.get_flag("untrust"),
+        local_ca: None,
         cors: matches.get_flag("cors"),
         coop: matches.get_flag("coop"),
         coep: matches.get_flag("coep"),
@@ -402,11 +455,7 @@ pub(crate) fn bind_addr_string(ip: IpAddr, port: u16) -> String {
 }
 
 pub(crate) fn server_url(config: &Config) -> String {
-    let scheme = if config.cert.is_some() {
-        "https"
-    } else {
-        "http"
-    };
+    let scheme = if config.is_https() { "https" } else { "http" };
     format!("{scheme}://{}", bind_addr_string(config.ip, config.port))
 }
 
@@ -418,7 +467,7 @@ pub(crate) fn local_url(config: &Config) -> Option<String> {
         return None;
     }
 
-    if config.cert.is_some() {
+    if config.is_https() {
         return Some(format!("https://localhost:{}", config.port));
     }
 
@@ -443,11 +492,7 @@ pub(crate) fn network_url(config: &Config, detected_network_ip: Option<IpAddr>) 
     } else {
         ip
     };
-    let scheme = if config.cert.is_some() {
-        "https"
-    } else {
-        "http"
-    };
+    let scheme = if config.is_https() { "https" } else { "http" };
     Some(format!(
         "{scheme}://{}",
         bind_addr_string(host, config.port)
@@ -650,6 +695,9 @@ pub(crate) fn test_config(ip: IpAddr) -> Config {
         range: true,
         cert: None,
         certpass: None,
+        trust: false,
+        untrust: false,
+        local_ca: None,
         cors: false,
         coop: false,
         coep: false,
@@ -747,6 +795,38 @@ mod tests {
 
         config.cert = None;
         assert_eq!(browser_url(&config), "http://192.168.1.10:8000");
+    }
+
+    #[test]
+    fn trust_flag_turns_on_https() {
+        let config = build_config(build_cli().get_matches_from(["ihost", "-T"])).unwrap();
+        assert!(config.trust && config.is_https());
+        assert_eq!(browser_url(&config), "https://localhost:8000");
+
+        let config = build_config(build_cli().get_matches_from(["ihost", "--trust"])).unwrap();
+        assert!(config.trust);
+
+        let config = build_config(build_cli().get_matches_from(["ihost", "-t", "4"])).unwrap();
+        assert!(!config.trust && !config.is_https());
+        assert_eq!(config.threads, 4);
+    }
+
+    #[test]
+    fn trust_conflicts_with_cert_and_untrust() {
+        let cert = env::current_exe().unwrap();
+        let cert = cert.to_str().unwrap();
+        for args in [
+            vec!["ihost", "-T", "--cert", cert],
+            vec!["ihost", "--untrust", "-T"],
+            vec!["ihost", "--untrust", "--cert", cert],
+        ] {
+            let err = build_cli().try_get_matches_from(&args).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{args:?}"
+            );
+        }
     }
 
     #[test]

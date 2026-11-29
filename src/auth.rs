@@ -165,7 +165,7 @@ fn session_token(headers: &HeaderMap) -> Option<&str> {
 /// it with POSTs, while links and QR-code scans still sign you in.
 fn session_cookie(config: &Config, token: &str, expire: bool) -> String {
     let mut cookie = format!("{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax");
-    if config.cert.is_some() {
+    if config.is_https() {
         cookie.push_str("; Secure");
     }
     if expire {
@@ -466,7 +466,26 @@ footer b { color: var(--ink); font-weight: 650; }
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        path::PathBuf,
+    };
+
     use super::*;
+    use crate::config::test_config;
+
+    #[test]
+    fn session_cookie_is_secure_only_over_https() {
+        let mut config = test_config(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert!(!session_cookie(&config, "t", false).contains("Secure"));
+
+        config.trust = true;
+        assert!(session_cookie(&config, "t", false).contains("; Secure"));
+
+        config.trust = false;
+        config.cert = Some(PathBuf::from("server.p12"));
+        assert!(session_cookie(&config, "t", false).contains("; Secure"));
+    }
 
     #[test]
     fn constant_time_eq_matches_only_equal_strings() {
