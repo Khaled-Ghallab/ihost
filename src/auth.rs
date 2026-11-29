@@ -19,6 +19,7 @@ use serde::Deserialize;
 
 use crate::{
     config::{AuthConfig, Config, parse_auth},
+    phone_ca,
     util::{escape_html, generate_token, upload_redirect_target},
 };
 
@@ -177,7 +178,11 @@ fn session_cookie(config: &Config, token: &str, expire: bool) -> String {
 /// Only same-site paths, so the login form can't be used to bounce people
 /// to another website, and never iHost's own `/__ihost/` URLs (after a failed
 /// attempt the address bar shows the login URL; reloading must not loop).
+/// The phone certificate page is the exception: signing in should land there.
 fn safe_next(next: &str) -> &str {
+    if next == phone_ca::CA_PATH {
+        return next;
+    }
     if next.starts_with('/')
         && !next.starts_with("//")
         && !next.contains('\\')
@@ -504,6 +509,8 @@ mod tests {
         assert_eq!(safe_next("/\\evil.example"), "/");
         assert_eq!(safe_next(""), "/");
         assert_eq!(safe_next("/__ihost/login"), "/");
+        assert_eq!(safe_next("/__ihost/ca"), "/__ihost/ca");
+        assert_eq!(safe_next("/__ihost/ca/rootCA.crt"), "/");
     }
 
     #[test]

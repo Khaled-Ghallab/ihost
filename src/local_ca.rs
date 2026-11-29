@@ -82,12 +82,16 @@ pub(crate) fn prepare(config: &Config) -> Result<Option<LocalTls>, String> {
         .into_iter()
         .partition(|ip| is_permitted(*ip));
     let (cert, key) = issue_leaf(&ca, &ips).map_err(|err| format!("server certificate: {err}"))?;
+    let ca_der = ca.cert.to_der().map_err(|err| err.to_string())?;
+    let sha256 = sha256_fingerprint(&ca.cert).map_err(|err| err.to_string())?;
 
     Ok(Some(LocalTls {
         status: LocalCaStatus {
             trust,
             ca_path,
             uncovered,
+            ca_der,
+            sha256,
         },
         cert,
         key,
@@ -262,6 +266,13 @@ pub(crate) fn leaf_ips(config: &Config) -> Vec<IpAddr> {
 pub(crate) fn fingerprint(cert: &X509) -> Result<String, ErrorStack> {
     let digest = cert.digest(MessageDigest::sha1())?;
     Ok(digest.iter().map(|byte| format!("{byte:02X}")).collect())
+}
+
+/// SHA-256 as colon-separated upper-case hex, as iOS and Android show it on their install screens.
+pub(crate) fn sha256_fingerprint(cert: &X509) -> Result<String, ErrorStack> {
+    let digest = cert.digest(MessageDigest::sha256())?;
+    let bytes: Vec<String> = digest.iter().map(|byte| format!("{byte:02X}")).collect();
+    Ok(bytes.join(":"))
 }
 
 /// Address ranges the CA may sign for: loopback, private and link-local.
@@ -474,6 +485,23 @@ mod tests {
         assert!(text.contains("DNS:localhost"), "{text}");
         assert!(text.contains("IP:192.168.0.0/255.255.0.0"), "{text}");
         assert!(text.contains("iHost local CA (test-host)"), "{text}");
+    }
+
+    #[test]
+    fn phones_get_the_public_certificate_and_its_sha256() {
+        let ca = create_ca("test-host").unwrap();
+        let der = ca.cert.to_der().unwrap();
+        let sha256 = sha256_fingerprint(&ca.cert).unwrap();
+
+        let parsed = X509::from_der(&der).unwrap();
+        assert_eq!(sha256_fingerprint(&parsed).unwrap(), sha256);
+        assert_eq!(sha256.len(), 32 * 3 - 1);
+        assert!(
+            sha256
+                .split(':')
+                .all(|byte| byte.len() == 2 && byte.chars().all(|c| c.is_ascii_hexdigit()))
+        );
+        assert!(!String::from_utf8_lossy(&der).contains("PRIVATE KEY"));
     }
 
     #[test]

@@ -271,7 +271,7 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    use crate::config::{AuthConfig, Config, UploadConfig};
+    use crate::config::{AuthConfig, Config, LocalCaStatus, TrustState, UploadConfig};
 
     use super::{PeerAddr, build_router};
 
@@ -1026,6 +1026,155 @@ mod tests {
                     "{name}"
                 );
             }
+
+            fs::remove_dir_all(root).unwrap();
+        });
+    }
+
+    /// A config as `-T` leaves it: a CA certificate (fake bytes here) and its fingerprint.
+    fn phone_ca_config(root: PathBuf) -> Config {
+        let mut config = test_config(root);
+        config.trust = true;
+        config.local_ca = Some(LocalCaStatus {
+            trust: TrustState::Trusted,
+            ca_path: PathBuf::from("rootCA.pem"),
+            uncovered: Vec::new(),
+            ca_der: b"\x30\x82fake-der".to_vec(),
+            sha256: (0u8..32)
+                .map(|byte| format!("{byte:02X}"))
+                .collect::<Vec<_>>()
+                .join(":"),
+        });
+        config
+    }
+
+    #[test]
+    fn phone_ca_routes_do_not_exist_without_trust() {
+        run_async_test(async {
+            let root = make_temp_dir();
+            for uri in ["/__ihost/ca", "/__ihost/ca/rootCA.crt"] {
+                let response = send(
+                    test_app(test_config(root.clone())),
+                    Request::builder().uri(uri).body(Body::empty()).unwrap(),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+            }
+            fs::remove_dir_all(root).unwrap();
+        });
+    }
+
+    #[test]
+    fn serves_the_ca_certificate_for_phones() {
+        run_async_test(async {
+            let root = make_temp_dir();
+            let response = send(
+                test_app(phone_ca_config(root.clone())),
+                Request::builder()
+                    .uri("/__ihost/ca/rootCA.crt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+
+            assert_eq!(response.status(), StatusCode::OK);
+            let headers = response.headers();
+            assert_eq!(
+                headers.get(header::CONTENT_TYPE).unwrap(),
+                "application/x-x509-ca-cert"
+            );
+            assert_eq!(
+                headers.get(header::CONTENT_DISPOSITION).unwrap(),
+                "attachment; filename=\"iHost-local-CA.crt\""
+            );
+            assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+            assert_eq!(&response_bytes(response).await[..], b"\x30\x82fake-der");
+
+            fs::remove_dir_all(root).unwrap();
+        });
+    }
+
+    #[test]
+    fn phone_ca_page_shows_fingerprint_and_steps() {
+        run_async_test(async {
+            let root = make_temp_dir();
+            let mut config = phone_ca_config(root.clone());
+            config.base_url = "/app/".to_owned();
+            let response = send(
+                test_app(config),
+                get_with(
+                    "/__ihost/ca",
+                    header::USER_AGENT,
+                    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)",
+                ),
+            )
+            .await;
+
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(
+                response
+                    .headers()
+                    .get(header::CONTENT_SECURITY_POLICY)
+                    .is_some()
+            );
+            let page = response_text(response).await;
+            assert!(page.contains(r#"href="/app/__ihost/ca/rootCA.crt""#));
+            assert!(page.contains(r#"href="/app/">Back to files"#));
+            assert!(page.contains("<span>00 01 02 03 04 05 06 07</span>"));
+            assert!(page.contains("<span>18 19 1A 1B 1C 1D 1E 1F</span>"));
+            // The iPhone steps open on an iPhone; Android's stay folded.
+            assert!(page.contains("<details open>\n          <summary>iPhone and iPad"));
+            assert!(page.contains("<details>\n          <summary>Android"));
+
+            fs::remove_dir_all(root).unwrap();
+        });
+    }
+
+    #[test]
+    fn phone_ca_routes_accept_only_reads() {
+        run_async_test(async {
+            let root = make_temp_dir();
+            let response = send(
+                test_app(phone_ca_config(root.clone())),
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/__ihost/ca")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(response.headers().get(header::ALLOW).unwrap(), "GET, HEAD");
+            fs::remove_dir_all(root).unwrap();
+        });
+    }
+
+    #[test]
+    fn phone_ca_page_asks_for_sign_in_and_returns_there() {
+        run_async_test(async {
+            let root = make_temp_dir();
+            let mut config = phone_ca_config(root.clone());
+            config.auth = protected_config(root.clone()).auth;
+
+            for uri in ["/__ihost/ca", "/__ihost/ca/rootCA.crt"] {
+                let response = send(
+                    test_app(config.clone()),
+                    Request::builder().uri(uri).body(Body::empty()).unwrap(),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
+            }
+
+            let signed_in = send(
+                test_app(config.clone()),
+                login_request("username=user&password=pass&next=%2F__ihost%2Fca"),
+            )
+            .await;
+            assert_eq!(signed_in.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                signed_in.headers().get(header::LOCATION).unwrap(),
+                "/__ihost/ca"
+            );
 
             fs::remove_dir_all(root).unwrap();
         });

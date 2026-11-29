@@ -4,6 +4,7 @@ mod config;
 mod handlers;
 #[cfg(feature = "tls")]
 mod local_ca;
+mod phone_ca;
 mod qr;
 mod server;
 #[cfg(feature = "tls")]

@@ -74,6 +74,10 @@ pub(crate) struct LocalCaStatus {
     pub(crate) ca_path: PathBuf,
     /// Network addresses outside the CA's Name Constraints, left out of the certificate.
     pub(crate) uncovered: Vec<IpAddr>,
+    /// The CA certificate (public part only, DER), offered to phones at `/__ihost/ca`.
+    pub(crate) ca_der: Vec<u8>,
+    /// SHA-256 of `ca_der` as colon-separated hex, the form phones show while installing.
+    pub(crate) sha256: String,
 }
 
 #[derive(Clone)]
