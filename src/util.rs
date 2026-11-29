@@ -219,11 +219,16 @@ pub(crate) fn header_value(value: &str) -> HeaderValue {
 }
 
 pub(crate) fn generate_csrf_token() -> Result<String, String> {
+    generate_token(CSRF_TOKEN_LEN)
+}
+
+/// Random alphanumeric token from the OS random source.
+pub(crate) fn generate_token(len: usize) -> Result<String, String> {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let mut bytes = [0u8; CSRF_TOKEN_LEN];
+    let mut bytes = vec![0u8; len];
     fill_random_bytes(&mut bytes)?;
 
-    let mut token = String::with_capacity(CSRF_TOKEN_LEN);
+    let mut token = String::with_capacity(len);
     for byte in bytes {
         token.push(ALPHABET[(byte as usize) % ALPHABET.len()] as char);
     }

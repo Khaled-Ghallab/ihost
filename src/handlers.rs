@@ -18,8 +18,6 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::Response,
 };
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use flate2::{
     Compression,
     write::{DeflateEncoder, GzEncoder},
@@ -30,7 +28,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
 use crate::{
-    config::{Config, parse_auth},
+    auth,
+    config::Config,
     server::PeerAddr,
     util::{
         decode_request_path, encode_link_path, escape_html, fmt_http_date, format_local_time,
@@ -277,9 +276,10 @@ async fn handle_request_inner(config: Arc<Config>, req: Request) -> Result<Respo
         headers: req.headers().clone(),
     };
 
-    if let Some(response) = authorize(config.as_ref(), &request_meta.headers)? {
-        return Ok(response);
-    }
+    let req = match auth::guard(config.as_ref(), req).await {
+        auth::Gate::Pass(req) => req,
+        auth::Gate::Respond(response) => return Ok(response),
+    };
 
     if config.cors && request_meta.method == Method::OPTIONS {
         return Ok(no_content_response());
@@ -358,52 +358,6 @@ async fn handle_request_inner(config: Arc<Config>, req: Request) -> Result<Respo
         )
         .await
     }
-}
-
-fn authorize(config: &Config, headers: &HeaderMap) -> Result<Option<Response>, AppError> {
-    let Some(auth) = &config.auth else {
-        return Ok(None);
-    };
-
-    let credentials = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Basic "))
-        .and_then(|encoded| BASE64_STANDARD.decode(encoded).ok())
-        .and_then(|decoded| String::from_utf8(decoded).ok())
-        .and_then(|decoded| parse_auth(&decoded).ok());
-
-    match credentials {
-        Some(given) if given.username == auth.username && given.password == auth.password => {
-            Ok(None)
-        }
-        _ => Ok(Some(unauthorized_response())),
-    }
-}
-
-/// Every rejected request carries `WWW-Authenticate`, so the browser asks for
-/// the username and password again. Without it, one typo leaves the browser
-/// resending the wrong credentials until it is restarted.
-fn unauthorized_response() -> Response {
-    let mut response = text_response(
-        StatusCode::UNAUTHORIZED,
-        "Username and password required. Reload the page to try again.",
-    );
-    response.headers_mut().insert(
-        header::WWW_AUTHENTICATE,
-        HeaderValue::from_static("Basic realm=\"ihost\", charset=\"UTF-8\""),
-    );
-    response
-}
-
-fn text_response(status: StatusCode, body: &str) -> Response {
-    build_response(
-        status,
-        "text/plain; charset=utf-8",
-        body.as_bytes().to_vec(),
-        false,
-        None,
-    )
 }
 
 fn no_content_response() -> Response {
@@ -837,9 +791,18 @@ async fn list_directory(
         .unwrap_or_default();
 
     let html = format!(
-        "<!DOCTYPE html>\n<html>\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no\"/>\n  <style> a {{ text-decoration:none; }} </style>\n</head>\n<body>\n  {upload_form}\n  <div>{breadcrumb}</div>\n  <hr />\n  <table>\n    {sort_links}\n    {rows}\n  </table>\n</body>\n</html>\n",
+        "<!DOCTYPE html>\n<html>\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no\"/>\n  <style> a {{ text-decoration:none; }} </style>\n</head>\n<body>\n  {upload_form}\n  <div>{breadcrumb}{sign_out}</div>\n  <hr />\n  <table>\n    {sort_links}\n    {rows}\n  </table>\n</body>\n</html>\n",
         upload_form = upload_form,
         breadcrumb = breadcrumb,
+        sign_out = if config.auth.is_some() {
+            format!(
+                " <a style=\"float:right;\" href=\"{}{}\">Sign out</a>",
+                config.base_url,
+                &auth::LOGOUT_PATH[1..]
+            )
+        } else {
+            String::new()
+        },
         sort_links = sort_links,
         rows = rows.join("\n"),
     );

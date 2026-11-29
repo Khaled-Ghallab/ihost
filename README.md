@@ -76,7 +76,7 @@ Uploads:
       --csrf <TOKEN>              Use a fixed CSRF token instead of a random one. Unsafe: the token shows up in process listings and shell history
 
 Security:
-  -a, --auth <USER:PASS>  Require a username and password (HTTP Basic Auth)
+  -a, --auth <USER:PASS>  Ask visitors to sign in with this username and password (a sign-in page in browsers; scripts can use HTTP Basic Auth, e.g. curl -u)
 
 HTTPS (requires the tls build feature):
       --cert <FILE>          Serve over HTTPS with this certificate (PKCS#12 / .p12)
@@ -125,6 +125,8 @@ Require a username and password:
 ```sh
 ihost -H -a me:secret .
 ```
+
+Browsers get a sign-in page (with a **Sign out** link in folder listings). Scripts can pass the same credentials with HTTP Basic Auth, for example `curl -u me:secret http://192.168.1.23:8000/file.txt`.
 
 Preview a built website and still accept uploads. With `-i` the folder shows its `index.html`, so the upload form lives on a separate page, `/?upload`, printed as **Upload at** on startup:
 
