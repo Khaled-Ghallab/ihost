@@ -110,6 +110,33 @@ a PEM key (`SslAcceptor::set_certificate_chain_file` + `set_private_key_file`), 
 current behaviour stays unchanged. Decision 2026-11-29: `--cert` **stays** and is not removed; it covers real
 certificates (domain, Tailscale, enterprise CA) that `--trust` does not cover.
 
+## Phase 4 (next, proposal only): certificate lifetime
+
+Recorded 2026-11-30 at the owner's request, after phase 3 (PR #10). Needs its own plan and approval.
+
+### 4a. Expiry in the banner (`--cert`)
+- The HTTPS row adds the certificate's end date: `on · fullchain.pem + privkey.pem · expires 2027-02-27 (89 days)`.
+- Under 14 days: shown in yellow with "renew soon". Already expired: shown in red, and the server
+  still starts (the owner may be testing), with a one-line explanation.
+- Read from `X509::not_after()`, which the loader already has. No new dependency.
+
+### 4b. Reload without a restart
+- **`--cert`:** check the cert and key files' modification times every 60 s. When they change
+  (certbot renews every ~60 days, `tailscale cert` every ~90), rebuild the `SslAcceptor` and swap it in
+  for **new** connections; open connections keep the old one. A file that fails to load keeps the old
+  certificate and prints one log line, so a half-written renewal cannot take the server down.
+- **`-T`:** the in-memory leaf is valid for 30 days. A server left running longer would start failing,
+  so it is reissued automatically a few days before it ends, through the same swap.
+- Mechanism: `HttpsListener` holds `Arc<RwLock<Arc<SslAcceptor>>>` (std only, no `arc-swap`);
+  each accept clones the current `Arc`. A file watcher crate (`notify`) is not needed for a 60 s check.
+- Tests: swapping changes the certificate served to the next handshake; a broken file keeps the old one;
+  the leaf reissue triggers near its end date (with an injected clock).
+
+### 4c. (Optional) Phase 2b: CA page over plain HTTP on the same port
+- Peek at the first byte of each connection (`0x16` = TLS handshake). Plain HTTP gets the
+  `/__ihost/ca` page and certificate, and a redirect to `https://` for everything else, so a phone's
+  first visit shows no warning. Kept separate because it touches the accept loop.
+
 ## Dependency and order
 
 The work touches `auth.rs`, which arrives with `feat/login-page` (not merged yet). Implementation
