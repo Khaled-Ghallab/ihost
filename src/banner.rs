@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::{
-    config::{Config, DEFAULT_THREADS, detect_network_ip, local_url, network_url},
+    config::{Config, DEFAULT_THREADS, TrustState, detect_network_ip, local_url, network_url},
     handlers::UPLOAD_PAGE_QUERY,
     qr,
     util::{human_size, now_string},
@@ -132,6 +132,24 @@ fn changed_settings(config: &Config) -> Vec<(&'static str, String)> {
     if let Some(auth) = &config.auth {
         rows.push(("Password", format!("required · user {}", auth.username)));
     }
+    if let Some(local_ca) = &config.local_ca {
+        let trust = match &local_ca.trust {
+            TrustState::Trusted => "trusted by this machine".to_owned(),
+            TrustState::Added => "just added to this machine's trusted certificates".to_owned(),
+            TrustState::Failed(reason) => format!("not trusted, browsers will warn ({reason})"),
+        };
+        rows.push(("HTTPS", format!("on · local CA, {trust}")));
+        if !local_ca.uncovered.is_empty() {
+            let ips: Vec<String> = local_ca.uncovered.iter().map(ToString::to_string).collect();
+            rows.push((
+                "",
+                format!(
+                    "{} is not a private address, so the certificate does not cover it",
+                    ips.join(", ")
+                ),
+            ));
+        }
+    }
     if let Some(cert) = &config.cert {
         let password = if config.certpass.is_some() {
             " · certificate password set"
@@ -201,7 +219,7 @@ mod tests {
     use std::{net::Ipv4Addr, path::PathBuf};
 
     use super::*;
-    use crate::config::{AuthConfig, UploadConfig, test_config};
+    use crate::config::{AuthConfig, LocalCaStatus, TrustState, UploadConfig, test_config};
 
     fn plain(text: &str) -> String {
         let mut out = String::new();
@@ -302,6 +320,29 @@ mod tests {
                 "Compress: *.js, *.css",
                 "Off: cache, sorting",
                 "Threads: 8",
+            ]
+        );
+    }
+
+    #[test]
+    fn shows_local_ca_trust_and_uncovered_addresses() {
+        let mut config = test_config(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        config.trust = true;
+        config.local_ca = Some(LocalCaStatus {
+            trust: TrustState::Failed("access denied".to_owned()),
+            ca_path: PathBuf::from("rootCA.pem"),
+            uncovered: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))],
+        });
+
+        let rows: Vec<String> = changed_settings(&config)
+            .into_iter()
+            .map(|(label, value)| format!("{label}: {value}"))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "HTTPS: on · local CA, not trusted, browsers will warn (access denied)",
+                ": 203.0.113.7 is not a private address, so the certificate does not cover it",
             ]
         );
     }

@@ -14,8 +14,13 @@ use std::{pin::Pin, time::Duration};
 #[cfg(feature = "tls")]
 use openssl::{
     pkcs12::Pkcs12,
+    pkey::{PKeyRef, Private},
     ssl::{Ssl, SslAcceptor, SslMethod},
+    x509::{X509, X509Ref},
 };
+
+#[cfg(feature = "tls")]
+use crate::local_ca::LocalTls;
 
 #[cfg(feature = "tls")]
 use tokio::net::TcpStream;
@@ -87,9 +92,21 @@ impl Connected<IncomingStream<'_, HttpsListener>> for PeerAddr {
     }
 }
 
-pub(crate) async fn run_server(config: Arc<Config>) -> io::Result<()> {
+/// `local_tls` is the `-T` certificate, prepared by `main` before the banner is printed.
+pub(crate) async fn run_server(
+    config: Arc<Config>,
+    #[cfg(feature = "tls")] local_tls: Option<LocalTls>,
+) -> io::Result<()> {
     let app = build_router(config.clone());
     let bind_addr = SocketAddr::new(config.ip, config.port);
+
+    #[cfg(feature = "tls")]
+    if let Some(local_tls) = local_tls {
+        let listener = TcpListener::bind(bind_addr).await?;
+        let acceptor = Arc::new(tls_acceptor(&local_tls.cert, &local_tls.key, Vec::new())?);
+        let listener = HttpsListener::new(listener, acceptor);
+        return serve_with_optional_open(listener, app, config).await;
+    }
 
     #[cfg(feature = "tls")]
     if let Some(cert_path) = &config.cert {
@@ -190,23 +207,34 @@ fn build_tls_acceptor(cert_path: &std::path::Path, password: &str) -> io::Result
     let private_key = parsed
         .pkey
         .ok_or_else(|| io::Error::other("private key missing in pkcs#12 file"))?;
+    let chain = parsed
+        .ca
+        .map(|chain| chain.into_iter().collect())
+        .unwrap_or_default();
 
+    tls_acceptor(&certificate, &private_key, chain)
+}
+
+#[cfg(feature = "tls")]
+fn tls_acceptor(
+    certificate: &X509Ref,
+    private_key: &PKeyRef<Private>,
+    chain: Vec<X509>,
+) -> io::Result<SslAcceptor> {
     let mut builder =
         SslAcceptor::mozilla_intermediate(SslMethod::tls()).map_err(io::Error::other)?;
     builder
-        .set_certificate(&certificate)
+        .set_certificate(certificate)
         .map_err(io::Error::other)?;
     builder
-        .set_private_key(&private_key)
+        .set_private_key(private_key)
         .map_err(io::Error::other)?;
     builder.check_private_key().map_err(io::Error::other)?;
 
-    if let Some(chain) = parsed.ca {
-        for cert in chain {
-            builder
-                .add_extra_chain_cert(cert)
-                .map_err(io::Error::other)?;
-        }
+    for cert in chain {
+        builder
+            .add_extra_chain_cert(cert)
+            .map_err(io::Error::other)?;
     }
 
     Ok(builder.build())
@@ -1025,6 +1053,9 @@ mod tests {
             range: true,
             cert: None,
             certpass: None,
+            trust: false,
+            untrust: false,
+            local_ca: None,
             cors: false,
             coop: false,
             coep: false,
