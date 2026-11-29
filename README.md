@@ -163,8 +163,26 @@ ihost -T -H ~/Photos
 The CA can only sign for `localhost`, `.local` and private network addresses (Name Constraints), so even a stolen key cannot impersonate real websites. A public network address is left out of the certificate and the banner says so.
 
 - **Firefox** keeps its own list: import `rootCA.pem` in Settings → Privacy & Security → View Certificates → Authorities, or on Windows/macOS set `security.enterprise_roots.enabled` to `true` in `about:config`.
-- **Phones and other devices** do not trust the CA until `rootCA.pem` is installed on them (iOS: install the profile, then enable it under Settings → General → About → Certificate Trust Settings).
+- **Phones and other devices** do not trust the CA until it is installed on them. See below.
 - **Remove it** with `ihost --untrust`: it takes the CA out of the trust store and deletes its files.
+
+### Trust it on your phone
+
+With `-T -H`, the banner shows a **Phone CA** link and the CA's SHA-256 fingerprint:
+
+```
+  HTTPS     on · local CA, trusted by this machine
+  Phone CA  https://192.168.1.20:8000/__ihost/ca
+  SHA-256   6E:74:BA:B0:BC:59:EC:4A:78:FE:AB:EA:41:42:95:ED
+            D5:7C:27:60:F1:A4:86:D4:41:C3:66:06:95:52:BA:BB
+```
+
+Open the link on the phone. The phone does not trust the CA yet, so this first visit shows a warning: continue past it once. The page has a **Download certificate** button and the install steps for iPhone/iPad and Android:
+
+- **iPhone and iPad** (Safari): download, then Settings → Profile Downloaded → Install, then turn it on under Settings → General → About → **Certificate Trust Settings**.
+- **Android**: download, then search Settings for **CA certificate** and install it. Chrome and Edge trust it; Firefox needs *Use third party CA certificates* in its secret settings.
+
+While installing, compare the fingerprint the phone shows with the one in the terminal: that proves nobody on the network swapped the file. Only the public certificate is served; the CA's key never leaves this machine. With `-a`, the page asks for the password like every other page. To remove it from the phone, delete the *iHost local CA* profile (iPhone) or user credential (Android); `ihost --untrust` only cleans up this computer.
 
 `-T` cannot be combined with `--cert`. Use `--cert` for a real certificate (your own domain, `tailscale cert`, a company CA).
 
