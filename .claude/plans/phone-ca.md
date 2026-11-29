@@ -1,6 +1,6 @@
 # Plan: `/__ihost/ca`: trust the local CA on phones (phase 2 of `local-ca.md`)
 
-Status: **draft, awaiting owner approval**. Branch: `feat/phone-ca` (from `main` @ `0202cb3`).
+Status: **approved 2026-11-29, implemented**. Owner decision: the routes stay behind `-a` (sign-in page). Branch: `feat/phone-ca` (from `main` @ `0202cb3`).
 
 ## Goal
 
@@ -31,9 +31,8 @@ is the trusted side, because it comes from the machine itself.
 | `/__ihost/ca` | HTML page: download button, fingerprint, short steps for iOS and Android, detected from `User-Agent` with both sections always available |
 | `/__ihost/ca/rootCA.crt` | The CA certificate in **DER**, `Content-Type: application/x-x509-ca-cert`, `Content-Disposition: attachment; filename="iHost-local-CA.crt"`, `Cache-Control: no-store` |
 
-- **Served before the auth gate** (like `/__ihost/login`): the certificate is public data, and
-  installing it does not need the password. The only thing it exposes is the machine name in the CA's CN
-  (`iHost local CA (<hostname>)`). If you prefer it behind `-a`, the change is one line. **Decision needed.**
+- **Behind `-a`** like every other page (owner decision 2026-11-29). After signing in, the login
+  form returns to `/__ihost/ca` (an explicit exception in `safe_next`).
 - The certificate bytes come from the `Ca` loaded at startup, kept in `LocalCaStatus` as DER plus the
   fingerprint. **No disk read per request**, and the private key never enters `Config`.
 - Paths respect `--base-url` the same way `/__ihost/login` does.
@@ -74,8 +73,9 @@ aloud, RTL-safe markup. `frontend-design` and `impeccable` run before the HTML i
 |---|---|
 | `src/config.rs` | `LocalCaStatus` gains `ca_der: Vec<u8>` and `fingerprint: String` |
 | `src/local_ca.rs` | fill both fields in `prepare()` |
-| `src/phone_ca.rs` (new) | the two responses and the HTML page, behind `#[cfg(feature = "tls")]` |
-| `src/handlers.rs` | route `/__ihost/ca*` before `auth::guard` |
+| `src/phone_ca.rs` (new) | the two responses and the HTML page (no `cfg`: without `tls`, `local_ca` is always `None`, so the routes fall through to 404) |
+| `src/handlers.rs` | route `/__ihost/ca*` right after `auth::guard` |
+| `src/auth.rs` | `safe_next` allows returning to `/__ihost/ca` after sign-in |
 | `src/banner.rs` | `Phone CA` row + fingerprint |
 | `README.md` / `README.ar.md` | "Trusting the CA on your phone" section with the steps above |
 
@@ -87,7 +87,7 @@ No new dependency.
   `X509::from_der` and its fingerprint equals the CA's.
 - The body never contains `PRIVATE KEY`, in either route.
 - Without `-T`: both routes return 404.
-- With `-a` (if the public decision stands): reachable without a session; `/` still asks for sign-in.
+- With `-a`: both routes answer 401 without a session; signing in returns to `/__ihost/ca`.
 - With `--base-url /app/`: the routes live under `/app/__ihost/ca`.
 - Banner: `Phone CA` row only with `-T` and a network URL; absent on loopback-only runs.
 - Build without `tls`: compiles and the routes do not exist.
