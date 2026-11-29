@@ -38,7 +38,7 @@ From the project folder:
 cargo install --path .
 ```
 
-With HTTPS support (PKCS#12 certificates):
+With HTTPS support (`-T`, `--cert`):
 
 ```sh
 cargo install --path . --features tls
@@ -79,8 +79,9 @@ Security:
   -a, --auth <USER:PASS>  Ask visitors to sign in with this username and password (a sign-in page in browsers; scripts can use HTTP Basic Auth, e.g. curl -u)
 
 HTTPS (requires the tls build feature):
-      --cert <FILE>          Serve over HTTPS with this certificate (PKCS#12 / .p12)
-      --certpass <PASSWORD>  Password for the certificate file
+      --cert <FILE>          Serve over HTTPS with this certificate: PEM (.pem / .crt) or PKCS#12 (.p12 / .pfx)
+      --key <FILE>           Private key for a PEM --cert, when it is in a separate file (e.g. privkey.pem)
+      --certpass <PASSWORD>  Password for the .p12 file, or for an encrypted PEM key
   -T, --trust                Serve over HTTPS with a certificate this machine trusts: creates a local certificate authority once and adds it to this machine's trusted certificates
       --untrust              Remove the local certificate authority created by --trust, then exit
 
@@ -186,11 +187,30 @@ While installing, compare the fingerprint the phone shows with the one in the te
 
 `-T` cannot be combined with `--cert`. Use `--cert` for a real certificate (your own domain, `tailscale cert`, a company CA).
 
-## HTTPS Example
+## HTTPS with your own certificate (`--cert`)
 
-`--cert` expects a PKCS#12 file such as `.p12` or `.pfx`. PEM files are not accepted directly.
+`--cert` reads PEM or PKCS#12; the format is detected from the file:
 
-### 1. Generate a local certificate and `.p12`
+```sh
+# Let's Encrypt (certbot)
+ihost -H --cert /etc/letsencrypt/live/example.com/fullchain.pem \
+         --key  /etc/letsencrypt/live/example.com/privkey.pem
+
+# After `tailscale cert myhost.tailnet.ts.net`
+ihost -H --cert myhost.tailnet.ts.net.crt --key myhost.tailnet.ts.net.key
+
+# Certificate and key in one PEM file
+ihost -H --cert server.pem
+
+# PKCS#12 (.p12 / .pfx)
+ihost -H --cert localhost.p12 --certpass changeit
+```
+
+- **PEM:** the first certificate is the server's; the ones after it are sent as the chain, as in `fullchain.pem`. Pass `--key` only when the key is in a separate file. If the key is encrypted, `--certpass` is its passphrase.
+- **Errors are caught before the server starts:** a file without a key, a key that belongs to another certificate, or an encrypted key without `--certpass`.
+- Files are read once at startup: after a certificate is renewed, restart ihost.
+
+### Try it with a self-signed certificate
 
 In Git Bash on Windows, prefix `openssl req` with `MSYS_NO_PATHCONV=1`, or it turns `/CN=localhost` into a file path.
 
@@ -208,28 +228,21 @@ openssl req \
   -days 7 \
   -subj "/CN=localhost" \
   -addext "subjectAltName=DNS:localhost"
-
-openssl pkcs12 \
-  -export \
-  -inkey key.pem \
-  -in cert.pem \
-  -out localhost.p12 \
-  -passout pass:changeit
 ```
 
-### 2. Start the server
+Start the server:
 
 ```sh
 ihost \
   -i \
   --ip 127.0.0.1 \
   --port 8443 \
-  --cert /tmp/ihost-tls/localhost.p12 \
-  --certpass changeit \
+  --cert /tmp/ihost-tls/cert.pem \
+  --key /tmp/ihost-tls/key.pem \
   .
 ```
 
-### 3. Verify it
+Need a `.p12` instead? `openssl pkcs12 -export -inkey key.pem -in cert.pem -out localhost.p12 -passout pass:changeit`, then `--cert localhost.p12 --certpass changeit`.
 
 Strict verification:
 

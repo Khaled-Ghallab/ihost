@@ -196,7 +196,14 @@ fn changed_settings(config: &Config) -> Vec<(&'static str, String)> {
         };
         rows.push((
             "HTTPS",
-            format!("on · {}{password}", cert.to_string_lossy()),
+            match &config.key {
+                Some(key) => format!(
+                    "on · {} + {}{password}",
+                    cert.to_string_lossy(),
+                    key.to_string_lossy()
+                ),
+                None => format!("on · {}{password}", cert.to_string_lossy()),
+            },
         ));
     }
     if config.index {
@@ -430,6 +437,24 @@ mod tests {
                 .iter()
                 .any(|row| row.starts_with("Phone CA"))
         );
+    }
+
+    #[test]
+    fn https_row_names_pem_certificate_and_key() {
+        let mut config = test_config(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        config.cert = Some(PathBuf::from("fullchain.pem"));
+        config.key = Some(PathBuf::from("privkey.pem"));
+        config.certpass = Some("hunter2".to_owned());
+
+        let rows: Vec<String> = changed_settings(&config)
+            .into_iter()
+            .map(|(label, value)| format!("{label}: {value}"))
+            .collect();
+        assert_eq!(
+            rows,
+            ["HTTPS: on · fullchain.pem + privkey.pem · certificate password set"]
+        );
+        assert!(!rows.concat().contains("hunter2"));
     }
 
     #[test]

@@ -43,8 +43,13 @@ fn main() {
         config.local_ca = local_tls.as_ref().map(|local_tls| local_tls.status.clone());
         (config, local_tls)
     };
+    #[cfg(feature = "tls")]
+    let acceptor = match server::prepare_tls(&config, local_tls) {
+        Ok(acceptor) => acceptor,
+        Err(message) => fail(&message),
+    };
     #[cfg(not(feature = "tls"))]
-    if config.trust {
+    if config.trust || config.cert.is_some() {
         fail(NO_TLS);
     }
 
@@ -76,7 +81,7 @@ fn main() {
         let result = run_server(
             config_for_server,
             #[cfg(feature = "tls")]
-            local_tls,
+            acceptor,
         )
         .await;
         if let Err(err) = result {

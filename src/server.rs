@@ -9,12 +9,12 @@ use axum::{
 use tokio::net::TcpListener;
 
 #[cfg(feature = "tls")]
-use std::{pin::Pin, time::Duration};
+use std::{path::Path, pin::Pin, time::Duration};
 
 #[cfg(feature = "tls")]
 use openssl::{
     pkcs12::Pkcs12,
-    pkey::{PKeyRef, Private},
+    pkey::{PKey, PKeyRef, Private},
     ssl::{Ssl, SslAcceptor, SslMethod},
     x509::{X509, X509Ref},
 };
@@ -93,37 +93,41 @@ impl Connected<IncomingStream<'_, HttpsListener>> for PeerAddr {
 }
 
 /// `local_tls` is the `-T` certificate, prepared by `main` before the banner is printed.
+/// Builds the HTTPS acceptor from `-T` or `--cert`, before the banner is printed,
+/// so a bad certificate or key is reported on its own and nothing starts.
+#[cfg(feature = "tls")]
+pub(crate) fn prepare_tls(
+    config: &Config,
+    local_tls: Option<LocalTls>,
+) -> Result<Option<SslAcceptor>, String> {
+    if let Some(local_tls) = local_tls {
+        return tls_acceptor(&local_tls.cert, &local_tls.key, Vec::new())
+            .map(Some)
+            .map_err(|err| format!("server certificate: {err}"));
+    }
+    match &config.cert {
+        Some(cert_path) => {
+            build_tls_acceptor(cert_path, config.key.as_deref(), config.certpass.as_deref())
+                .map(Some)
+                .map_err(|err| err.to_string())
+        }
+        None => Ok(None),
+    }
+}
+
+/// `acceptor` is the HTTPS setup from `prepare_tls`; without it the server speaks plain HTTP.
 pub(crate) async fn run_server(
     config: Arc<Config>,
-    #[cfg(feature = "tls")] local_tls: Option<LocalTls>,
+    #[cfg(feature = "tls")] acceptor: Option<SslAcceptor>,
 ) -> io::Result<()> {
     let app = build_router(config.clone());
     let bind_addr = SocketAddr::new(config.ip, config.port);
 
     #[cfg(feature = "tls")]
-    if let Some(local_tls) = local_tls {
+    if let Some(acceptor) = acceptor {
         let listener = TcpListener::bind(bind_addr).await?;
-        let acceptor = Arc::new(tls_acceptor(&local_tls.cert, &local_tls.key, Vec::new())?);
-        let listener = HttpsListener::new(listener, acceptor);
+        let listener = HttpsListener::new(listener, Arc::new(acceptor));
         return serve_with_optional_open(listener, app, config).await;
-    }
-
-    #[cfg(feature = "tls")]
-    if let Some(cert_path) = &config.cert {
-        let listener = TcpListener::bind(bind_addr).await?;
-        let acceptor = Arc::new(build_tls_acceptor(
-            cert_path,
-            config.certpass.as_deref().unwrap_or(""),
-        )?);
-        let listener = HttpsListener::new(listener, acceptor);
-        return serve_with_optional_open(listener, app, config).await;
-    }
-
-    #[cfg(not(feature = "tls"))]
-    if config.cert.is_some() {
-        return Err(io::Error::other(
-            "TLS support is not enabled during compilation of ihost",
-        ));
     }
 
     let listener = TcpListener::bind(bind_addr).await?;
@@ -196,23 +200,179 @@ async fn maybe_open_browser(config: Arc<Config>) {
     }
 }
 
+/// Certificate, private key and the chain to send with it, however `--cert` stores them.
 #[cfg(feature = "tls")]
-fn build_tls_acceptor(cert_path: &std::path::Path, password: &str) -> io::Result<SslAcceptor> {
-    let der = std::fs::read(cert_path)?;
-    let pkcs12 = Pkcs12::from_der(&der).map_err(io::Error::other)?;
-    let parsed = pkcs12.parse2(password).map_err(io::Error::other)?;
-    let certificate = parsed
-        .cert
-        .ok_or_else(|| io::Error::other("certificate missing in pkcs#12 file"))?;
-    let private_key = parsed
-        .pkey
-        .ok_or_else(|| io::Error::other("private key missing in pkcs#12 file"))?;
-    let chain = parsed
-        .ca
-        .map(|chain| chain.into_iter().collect())
-        .unwrap_or_default();
+struct ServerCertificate {
+    cert: X509,
+    key: PKey<Private>,
+    chain: Vec<X509>,
+}
 
-    tls_acceptor(&certificate, &private_key, chain)
+#[cfg(feature = "tls")]
+fn build_tls_acceptor(
+    cert_path: &Path,
+    key_path: Option<&Path>,
+    password: Option<&str>,
+) -> io::Result<SslAcceptor> {
+    let loaded = load_certificate(cert_path, key_path, password).map_err(io::Error::other)?;
+    tls_acceptor(&loaded.cert, &loaded.key, loaded.chain)
+}
+
+/// Reads `--cert` as PEM when it is text starting with `-----BEGIN`, otherwise as PKCS#12.
+#[cfg(feature = "tls")]
+fn load_certificate(
+    cert_path: &Path,
+    key_path: Option<&Path>,
+    password: Option<&str>,
+) -> Result<ServerCertificate, String> {
+    let bytes =
+        std::fs::read(cert_path).map_err(|err| format!("{}: {err}", cert_path.display()))?;
+    let loaded = if bytes.trim_ascii_start().starts_with(b"-----BEGIN") {
+        load_pem(cert_path, &bytes, key_path, password)?
+    } else {
+        if key_path.is_some() {
+            return Err(format!(
+                "{} is a PKCS#12 file, which already holds the key; --key is only for PEM certificates",
+                cert_path.display()
+            ));
+        }
+        load_pkcs12(cert_path, &bytes, password.unwrap_or(""))?
+    };
+
+    let matches = loaded
+        .cert
+        .public_key()
+        .is_ok_and(|public| public.public_eq(&loaded.key));
+    if !matches {
+        let key_file = key_path.unwrap_or(cert_path);
+        return Err(format!(
+            "the key in {} does not belong to the certificate in {}",
+            key_file.display(),
+            cert_path.display()
+        ));
+    }
+    Ok(loaded)
+}
+
+#[cfg(feature = "tls")]
+fn load_pkcs12(path: &Path, der: &[u8], password: &str) -> Result<ServerCertificate, String> {
+    let invalid = |err: openssl::error::ErrorStack| format!("{}: {err}", path.display());
+    let parsed = Pkcs12::from_der(der)
+        .map_err(invalid)?
+        .parse2(password)
+        .map_err(|_| {
+            format!(
+                "cannot open {}: wrong --certpass, or not a PKCS#12 file",
+                path.display()
+            )
+        })?;
+    Ok(ServerCertificate {
+        cert: parsed
+            .cert
+            .ok_or_else(|| format!("{}: no certificate in the PKCS#12 file", path.display()))?,
+        key: parsed
+            .pkey
+            .ok_or_else(|| format!("{}: no private key in the PKCS#12 file", path.display()))?,
+        chain: parsed
+            .ca
+            .map(|chain| chain.into_iter().collect())
+            .unwrap_or_default(),
+    })
+}
+
+/// The first certificate is the server's, the rest are its chain (as in certbot's
+/// `fullchain.pem`). The key comes from `--key`, or from the certificate file itself.
+#[cfg(feature = "tls")]
+fn load_pem(
+    cert_path: &Path,
+    pem: &[u8],
+    key_path: Option<&Path>,
+    password: Option<&str>,
+) -> Result<ServerCertificate, String> {
+    let mut certs = pem_blocks(pem, "CERTIFICATE")
+        .map(|block| X509::from_pem(block).map_err(|err| format!("{}: {err}", cert_path.display())))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter();
+    let cert = certs
+        .next()
+        .ok_or_else(|| format!("no certificate found in {}", cert_path.display()))?;
+
+    let (key_file, key_pem) = match key_path {
+        Some(path) => (
+            path,
+            std::fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?,
+        ),
+        None => (cert_path, pem.to_vec()),
+    };
+    let key = pem_private_key(key_file, &key_pem, password, key_path.is_none())?;
+
+    Ok(ServerCertificate {
+        cert,
+        key,
+        chain: certs.collect(),
+    })
+}
+
+#[cfg(feature = "tls")]
+fn pem_private_key(
+    path: &Path,
+    pem: &[u8],
+    password: Option<&str>,
+    from_cert_file: bool,
+) -> Result<PKey<Private>, String> {
+    let text = String::from_utf8_lossy(pem);
+    if !text.contains("PRIVATE KEY-----") {
+        return Err(if from_cert_file {
+            format!(
+                "{} has no private key; pass it with --key <FILE>",
+                path.display()
+            )
+        } else {
+            format!("no private key found in {}", path.display())
+        });
+    }
+    let encrypted = text.contains("ENCRYPTED");
+    if encrypted && password.is_none() {
+        return Err(format!(
+            "the key in {} is encrypted; give its passphrase with --certpass",
+            path.display()
+        ));
+    }
+
+    // Always the passphrase variant: without one, OpenSSL would prompt on the terminal
+    // for an encrypted key instead of failing.
+    PKey::private_key_from_pem_passphrase(pem, password.unwrap_or("").as_bytes()).map_err(|err| {
+        if encrypted {
+            format!(
+                "cannot decrypt the key in {}: wrong --certpass",
+                path.display()
+            )
+        } else {
+            format!("{}: {err}", path.display())
+        }
+    })
+}
+
+/// Every `-----BEGIN <label>----- … -----END <label>-----` block, in order.
+#[cfg(feature = "tls")]
+fn pem_blocks<'a>(pem: &'a [u8], label: &str) -> impl Iterator<Item = &'a [u8]> {
+    let begin = format!("-----BEGIN {label}-----").into_bytes();
+    let end = format!("-----END {label}-----").into_bytes();
+    let mut rest = pem;
+    std::iter::from_fn(move || {
+        let start = find(rest, &begin)?;
+        let stop = start + find(&rest[start..], &end)? + end.len();
+        let block = &rest[start..stop];
+        rest = &rest[stop..];
+        Some(block)
+    })
+}
+
+#[cfg(feature = "tls")]
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 #[cfg(feature = "tls")]
@@ -1202,6 +1362,7 @@ mod tests {
             range: true,
             cert: None,
             certpass: None,
+            key: None,
             trust: false,
             untrust: false,
             local_ca: None,
@@ -1251,5 +1412,151 @@ mod tests {
         ));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+}
+
+#[cfg(all(test, feature = "tls"))]
+mod certificate_tests {
+    use std::{fs, path::PathBuf};
+
+    use openssl::{pkcs12::Pkcs12, symm::Cipher};
+
+    use super::{build_tls_acceptor, load_certificate};
+    use crate::local_ca::{create_ca, issue_leaf};
+
+    /// A CA and a leaf it signed, as PEM: the shape of certbot's and Tailscale's files.
+    struct Files {
+        dir: PathBuf,
+        leaf: Vec<u8>,
+        ca: Vec<u8>,
+        key: Vec<u8>,
+        leaf_der: Vec<u8>,
+    }
+
+    impl Files {
+        fn new() -> Self {
+            let ca = create_ca("test-host").unwrap();
+            let (leaf, key) = issue_leaf(&ca, &[]).unwrap();
+            let dir = std::env::temp_dir().join(format!(
+                "ihost-cert-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self {
+                dir,
+                leaf: leaf.to_pem().unwrap(),
+                ca: ca.cert.to_pem().unwrap(),
+                key: key.private_key_to_pem_pkcs8().unwrap(),
+                leaf_der: leaf.to_der().unwrap(),
+            }
+        }
+
+        fn write(&self, name: &str, parts: &[&[u8]]) -> PathBuf {
+            let path = self.dir.join(name);
+            fs::write(&path, parts.concat()).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Files {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn error(result: Result<super::ServerCertificate, String>) -> String {
+        match result {
+            Ok(_) => panic!("expected an error"),
+            Err(message) => message,
+        }
+    }
+
+    #[test]
+    fn separate_pem_certificate_chain_and_key() {
+        let files = Files::new();
+        let cert = files.write("fullchain.pem", &[&files.leaf, &files.ca]);
+        let key = files.write("privkey.pem", &[&files.key]);
+
+        let loaded = load_certificate(&cert, Some(&key), None).unwrap();
+        assert_eq!(loaded.cert.to_der().unwrap(), files.leaf_der);
+        assert_eq!(loaded.chain.len(), 1);
+        assert!(build_tls_acceptor(&cert, Some(&key), None).is_ok());
+    }
+
+    #[test]
+    fn combined_pem_needs_no_key_flag() {
+        let files = Files::new();
+        // Leading blank line and the key before the certificate: both are fine.
+        let cert = files.write("server.pem", &[b"\n", &files.key, &files.leaf]);
+
+        let loaded = load_certificate(&cert, None, None).unwrap();
+        assert_eq!(loaded.cert.to_der().unwrap(), files.leaf_der);
+        assert!(loaded.chain.is_empty());
+    }
+
+    #[test]
+    fn pem_without_key_asks_for_key_flag() {
+        let files = Files::new();
+        let cert = files.write("cert.pem", &[&files.leaf]);
+        let message = error(load_certificate(&cert, None, None));
+        assert!(message.contains("pass it with --key"), "{message}");
+    }
+
+    #[test]
+    fn key_of_another_certificate_is_rejected() {
+        let files = Files::new();
+        let other = Files::new();
+        let cert = files.write("cert.pem", &[&files.leaf]);
+        let key = files.write("other-key.pem", &[&other.key]);
+        let message = error(load_certificate(&cert, Some(&key), None));
+        assert!(
+            message.contains("does not belong to the certificate"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn encrypted_key_uses_certpass() {
+        let files = Files::new();
+        let pkey = openssl::pkey::PKey::private_key_from_pem(&files.key).unwrap();
+        let encrypted = pkey
+            .private_key_to_pem_pkcs8_passphrase(Cipher::aes_256_cbc(), b"s3cret")
+            .unwrap();
+        let cert = files.write("cert.pem", &[&files.leaf]);
+        let key = files.write("key.pem", &[&encrypted]);
+
+        assert!(load_certificate(&cert, Some(&key), Some("s3cret")).is_ok());
+        let missing = error(load_certificate(&cert, Some(&key), None));
+        assert!(
+            missing.contains("give its passphrase with --certpass"),
+            "{missing}"
+        );
+        let wrong = error(load_certificate(&cert, Some(&key), Some("nope")));
+        assert!(wrong.contains("wrong --certpass"), "{wrong}");
+    }
+
+    #[test]
+    fn pkcs12_still_works_and_rejects_key_flag() {
+        let files = Files::new();
+        let cert = openssl::x509::X509::from_pem(&files.leaf).unwrap();
+        let pkey = openssl::pkey::PKey::private_key_from_pem(&files.key).unwrap();
+        let p12 = Pkcs12::builder()
+            .name("ihost")
+            .pkey(&pkey)
+            .cert(&cert)
+            .build2("changeit")
+            .unwrap()
+            .to_der()
+            .unwrap();
+        let path = files.write("localhost.p12", &[&p12]);
+        let key = files.write("key.pem", &[&files.key]);
+
+        let loaded = load_certificate(&path, None, Some("changeit")).unwrap();
+        assert_eq!(loaded.cert.to_der().unwrap(), files.leaf_der);
+        let wrong = error(load_certificate(&path, None, Some("nope")));
+        assert!(wrong.contains("wrong --certpass"), "{wrong}");
+        let with_key = error(load_certificate(&path, Some(&key), Some("changeit")));
+        assert!(with_key.contains("--key is only for PEM"), "{with_key}");
     }
 }

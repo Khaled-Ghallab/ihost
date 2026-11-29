@@ -26,6 +26,8 @@ pub(crate) struct Config {
     pub(crate) range: bool,
     pub(crate) cert: Option<PathBuf>,
     pub(crate) certpass: Option<String>,
+    /// `--key`: PEM private key for a PEM `--cert` (certbot, `tailscale cert`).
+    pub(crate) key: Option<PathBuf>,
     /// `-T`: serve HTTPS with a certificate from this machine's local CA.
     pub(crate) trust: bool,
     /// `--untrust`: remove the local CA, then exit.
@@ -242,14 +244,24 @@ pub(crate) fn build_cli() -> Command {
                 .value_parser(clap::builder::ValueParser::new(parse_existing_file))
                 .conflicts_with("trust")
                 .help_heading(HEADING_HTTPS)
-                .help("Serve over HTTPS with this certificate (PKCS#12 / .p12)"),
+                .help("Serve over HTTPS with this certificate: PEM (.pem / .crt) or PKCS#12 (.p12 / .pfx)"),
+        )
+        .arg(
+            Arg::new("key")
+                .long("key")
+                .value_name("FILE")
+                .value_parser(clap::builder::ValueParser::new(parse_existing_file))
+                .requires("cert")
+                .conflicts_with("trust")
+                .help_heading(HEADING_HTTPS)
+                .help("Private key for a PEM --cert, when it is in a separate file (e.g. privkey.pem)"),
         )
         .arg(
             Arg::new("certpass")
                 .long("certpass")
                 .value_name("PASSWORD")
                 .help_heading(HEADING_HTTPS)
-                .help("Password for the certificate file"),
+                .help("Password for the .p12 file, or for an encrypted PEM key"),
         )
         .arg(
             Arg::new("trust")
@@ -401,6 +413,7 @@ pub(crate) fn build_config(matches: clap::ArgMatches) -> Result<Config, String> 
         range: !matches.get_flag("norange"),
         cert: matches.get_one::<PathBuf>("cert").cloned(),
         certpass: matches.get_one::<String>("certpass").cloned(),
+        key: matches.get_one::<PathBuf>("key").cloned(),
         trust: matches.get_flag("trust"),
         untrust: matches.get_flag("untrust"),
         local_ca: None,
@@ -699,6 +712,7 @@ pub(crate) fn test_config(ip: IpAddr) -> Config {
         range: true,
         cert: None,
         certpass: None,
+        key: None,
         trust: false,
         untrust: false,
         local_ca: None,
@@ -831,6 +845,33 @@ mod tests {
                 "{args:?}"
             );
         }
+    }
+
+    #[test]
+    fn key_needs_cert_and_conflicts_with_trust() {
+        let file = env::current_exe().unwrap();
+        let file = file.to_str().unwrap();
+
+        let err = build_cli()
+            .try_get_matches_from(["ihost", "--key", file])
+            .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+
+        let err = build_cli()
+            .try_get_matches_from(["ihost", "-T", "--key", file])
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                clap::error::ErrorKind::ArgumentConflict
+                    | clap::error::ErrorKind::MissingRequiredArgument
+            ),
+            "{err}"
+        );
+
+        let matches = build_cli().get_matches_from(["ihost", "--cert", file, "--key", file]);
+        let config = build_config(matches).unwrap();
+        assert_eq!(config.key.as_deref(), Some(std::path::Path::new(file)));
     }
 
     #[test]
