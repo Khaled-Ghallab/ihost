@@ -102,6 +102,14 @@ returns `Cert(path) | LocalCa | None`, so that `-T` is not forgotten in any of t
 `/__ihost/ca` page + QR code in the banner for downloading `rootCA.pem` from phones
 (the public part only), with installation steps for iOS ("Full Trust") and Android.
 
+## Phase 3 (not in this task, proposal only): `--key` to accept PEM
+
+`--cert` currently accepts PKCS#12 (`.p12`/`.pfx`) only, while Let's Encrypt and `tailscale cert`
+produce PEM files. We add `--key <FILE>`: if it is given, `--cert` is read as a PEM chain and `--key` as
+a PEM key (`SslAcceptor::set_certificate_chain_file` + `set_private_key_file`), and without it the
+current behaviour stays unchanged. Decision 2026-11-29: `--cert` **stays** and is not removed; it covers real
+certificates (domain, Tailscale, enterprise CA) that `--trust` does not cover.
+
 ## Dependency and order
 
 The work touches `auth.rs`, which arrives with `feat/login-page` (not merged yet). Implementation
