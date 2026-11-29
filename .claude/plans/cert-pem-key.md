@@ -1,6 +1,6 @@
 # Plan: `--cert` accepts PEM, with `--key` (phase 3 of `local-ca.md`)
 
-Status: **draft, awaiting owner approval**. Branch: `feat/cert-pem-key` (from `main` @ `a18ac85`).
+Status: **approved 2026-11-29, implemented**. Also: the HTTPS acceptor is now built in `main` before the banner, so certificate errors print alone instead of after "Can not bind on …". Branch: `feat/cert-pem-key` (from `main` @ `a18ac85`).
 
 ## Goal
 
