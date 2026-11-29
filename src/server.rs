@@ -230,6 +230,7 @@ mod tests {
         io::Read,
         net::{IpAddr, Ipv4Addr},
         path::PathBuf,
+        sync::Arc,
     };
 
     use axum::{
@@ -317,36 +318,69 @@ mod tests {
         });
     }
 
+    fn protected_config(root: PathBuf) -> Config {
+        let mut config = test_config(root);
+        config.auth = Some(AuthConfig {
+            username: "user".to_owned(),
+            password: "pass".to_owned(),
+        });
+        config
+    }
+
+    fn get_with(uri: &str, header_name: header::HeaderName, value: &str) -> Request<Body> {
+        Request::builder()
+            .uri(uri)
+            .header(header_name, value)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    fn login_request(body: &str) -> Request<Body> {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/__ihost/login")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body.to_owned()))
+            .unwrap()
+    }
+
     #[test]
-    fn enforces_basic_auth() {
+    fn shows_login_page_instead_of_browser_prompt() {
         run_async_test(async {
             let root = make_temp_dir();
             fs::write(root.join("secret.txt"), "classified").unwrap();
+            let config = protected_config(root.clone());
 
-            let mut config = test_config(root.clone());
-            config.auth = Some(AuthConfig {
-                username: "user".to_owned(),
-                password: "pass".to_owned(),
-            });
-
-            let unauthorized = send(
-                test_app(config.clone()),
+            let response = send(
+                test_app(config),
                 Request::builder()
-                    .uri("/secret.txt")
+                    .uri("/secret.txt?x=1")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await;
-            assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            // No WWW-Authenticate: the browser must not show its own prompt.
+            assert!(!response.headers().contains_key(header::WWW_AUTHENTICATE));
             assert_eq!(
-                unauthorized
-                    .headers()
-                    .get(header::WWW_AUTHENTICATE)
-                    .unwrap()
-                    .to_str()
-                    .unwrap(),
-                "Basic realm=\"ihost\", charset=\"UTF-8\""
+                response.headers().get(header::CONTENT_TYPE).unwrap(),
+                "text/html; charset=utf-8"
             );
+            let page = response_text(response).await;
+            assert!(page.contains(r#"action="/__ihost/login""#));
+            assert!(page.contains(r#"name="next" value="/secret.txt?x=1""#));
+            assert!(!page.contains("classified"));
+
+            fs::remove_dir_all(root).unwrap();
+        });
+    }
+
+    #[test]
+    fn basic_auth_header_still_works_for_scripts() {
+        run_async_test(async {
+            let root = make_temp_dir();
+            fs::write(root.join("secret.txt"), "classified").unwrap();
+            let config = protected_config(root.clone());
 
             for bad_credentials in [
                 "Basic dXNlcjp3cm9uZw==", // user:wrong
@@ -355,31 +389,143 @@ mod tests {
             ] {
                 let rejected = send(
                     test_app(config.clone()),
-                    Request::builder()
-                        .uri("/secret.txt")
-                        .header(header::AUTHORIZATION, bad_credentials)
-                        .body(Body::empty())
-                        .unwrap(),
+                    get_with("/secret.txt", header::AUTHORIZATION, bad_credentials),
                 )
                 .await;
-                assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
-                assert!(
-                    rejected.headers().contains_key(header::WWW_AUTHENTICATE),
-                    "no re-prompt for {bad_credentials}"
+                assert_eq!(
+                    rejected.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "{bad_credentials}"
                 );
             }
 
             let authorized = send(
                 test_app(config),
-                Request::builder()
-                    .uri("/secret.txt")
-                    .header(header::AUTHORIZATION, "Basic dXNlcjpwYXNz")
-                    .body(Body::empty())
-                    .unwrap(),
+                get_with("/secret.txt", header::AUTHORIZATION, "Basic dXNlcjpwYXNz"),
             )
             .await;
             assert_eq!(authorized.status(), StatusCode::OK);
             assert_eq!(response_text(authorized).await, "classified");
+
+            fs::remove_dir_all(root).unwrap();
+        });
+    }
+
+    #[test]
+    fn login_sets_session_cookie_and_logout_clears_it() {
+        run_async_test(async {
+            let root = make_temp_dir();
+            fs::write(root.join("secret.txt"), "classified").unwrap();
+            let config = protected_config(root.clone());
+
+            // Wrong password: the form again, with an error, nothing set.
+            let wrong = send(
+                test_app(config.clone()),
+                login_request("username=user&password=nope&next=%2Fsecret.txt"),
+            )
+            .await;
+            assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+            assert!(!wrong.headers().contains_key(header::SET_COOKIE));
+            let page = response_text(wrong).await;
+            assert!(page.contains("Wrong username or password"));
+            assert!(page.contains(r#"name="username" value="user""#));
+            assert!(page.contains(r#"name="next" value="/secret.txt""#));
+
+            // Right password: cookie + back to where the user was going.
+            let ok = send(
+                test_app(config.clone()),
+                login_request("username=user&password=pass&next=%2Fsecret.txt"),
+            )
+            .await;
+            assert_eq!(ok.status(), StatusCode::SEE_OTHER);
+            assert_eq!(ok.headers().get(header::LOCATION).unwrap(), "/secret.txt");
+            let cookie = ok
+                .headers()
+                .get(header::SET_COOKIE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax"));
+            let session = cookie.split(';').next().unwrap().to_owned();
+
+            let with_cookie = send(
+                test_app(config.clone()),
+                get_with("/secret.txt", header::COOKIE, &session),
+            )
+            .await;
+            assert_eq!(with_cookie.status(), StatusCode::OK);
+            assert_eq!(response_text(with_cookie).await, "classified");
+
+            // A made-up session is rejected.
+            let forged = send(
+                test_app(config.clone()),
+                get_with("/secret.txt", header::COOKIE, "ihost_session=forged"),
+            )
+            .await;
+            assert_eq!(forged.status(), StatusCode::UNAUTHORIZED);
+
+            // Sign out: cookie cleared, session no longer valid.
+            let logout = send(
+                test_app(config.clone()),
+                get_with("/__ihost/logout", header::COOKIE, &session),
+            )
+            .await;
+            assert_eq!(logout.status(), StatusCode::SEE_OTHER);
+            assert!(
+                logout
+                    .headers()
+                    .get(header::SET_COOKIE)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .contains("Max-Age=0")
+            );
+            let after = send(
+                test_app(config),
+                get_with("/secret.txt", header::COOKIE, &session),
+            )
+            .await;
+            assert_eq!(after.status(), StatusCode::UNAUTHORIZED);
+
+            fs::remove_dir_all(root).unwrap();
+        });
+    }
+
+    #[test]
+    fn login_never_redirects_to_another_site() {
+        run_async_test(async {
+            let root = make_temp_dir();
+            let config = protected_config(root.clone());
+
+            let response = send(
+                test_app(config),
+                login_request("username=user&password=pass&next=%2F%2Fevil.example%2F"),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert_eq!(response.headers().get(header::LOCATION).unwrap(), "/");
+
+            fs::remove_dir_all(root).unwrap();
+        });
+    }
+
+    #[test]
+    fn folder_listing_has_sign_out_link_when_protected() {
+        run_async_test(async {
+            let root = make_temp_dir();
+            let config = protected_config(root.clone());
+
+            let listing = send(
+                test_app(config),
+                get_with("/", header::AUTHORIZATION, "Basic dXNlcjpwYXNz"),
+            )
+            .await;
+            assert!(
+                response_text(listing)
+                    .await
+                    .contains(r#"href="/__ihost/logout">Sign out"#)
+            );
 
             fs::remove_dir_all(root).unwrap();
         });
@@ -892,6 +1038,7 @@ mod tests {
             silent: true,
             open: false,
             base_url: "/".to_owned(),
+            sessions: Arc::default(),
         }
     }
 

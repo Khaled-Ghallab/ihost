@@ -4,12 +4,16 @@ use std::{
     path::{Path, PathBuf},
     process::Command as ProcessCommand,
     str::FromStr,
+    sync::Arc,
 };
 
 use axum::http::Uri;
 use clap::{Arg, ArgAction, Command};
 
-use crate::util::{generate_csrf_token, resolve_relative_path};
+use crate::{
+    auth::Sessions,
+    util::{generate_csrf_token, resolve_relative_path},
+};
 
 #[derive(Clone)]
 pub(crate) struct Config {
@@ -35,6 +39,8 @@ pub(crate) struct Config {
     pub(crate) silent: bool,
     pub(crate) open: bool,
     pub(crate) base_url: String,
+    /// Signed-in browser sessions for `-a`; shared by all requests.
+    pub(crate) sessions: Arc<Sessions>,
 }
 
 #[derive(Clone)]
@@ -189,7 +195,7 @@ pub(crate) fn build_cli() -> Command {
                 .value_name("USER:PASS")
                 .value_parser(clap::builder::ValueParser::new(parse_auth_arg))
                 .help_heading(HEADING_SECURITY)
-                .help("Require a username and password (HTTP Basic Auth)"),
+                .help("Ask visitors to sign in with this username and password (a sign-in page in browsers; scripts can use HTTP Basic Auth, e.g. curl -u)"),
         )
         // HTTPS
         .arg(
@@ -366,6 +372,7 @@ pub(crate) fn build_config(matches: clap::ArgMatches) -> Result<Config, String> 
         silent: matches.get_flag("silent"),
         open: matches.get_flag("open"),
         base_url,
+        sessions: Arc::default(),
     })
 }
 
@@ -656,6 +663,7 @@ pub(crate) fn test_config(ip: IpAddr) -> Config {
         silent: false,
         open: false,
         base_url: "/".to_owned(),
+        sessions: Arc::default(),
     }
 }
 
