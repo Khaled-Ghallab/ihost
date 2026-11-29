@@ -30,6 +30,7 @@ use tokio::sync::mpsc;
 use crate::{
     auth,
     config::Config,
+    phone_ca,
     server::PeerAddr,
     util::{
         decode_request_path, encode_link_path, escape_html, fmt_http_date, format_local_time,
@@ -280,6 +281,10 @@ async fn handle_request_inner(config: Arc<Config>, req: Request) -> Result<Respo
         auth::Gate::Pass(req) => req,
         auth::Gate::Respond(response) => return Ok(response),
     };
+
+    if let Some(response) = phone_ca::respond(config.as_ref(), &req) {
+        return Ok(response);
+    }
 
     if config.cors && request_meta.method == Method::OPTIONS {
         return Ok(no_content_response());

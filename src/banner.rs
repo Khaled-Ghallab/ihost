@@ -9,7 +9,7 @@ use std::{
 use crate::{
     config::{Config, DEFAULT_THREADS, TrustState, detect_network_ip, local_url, network_url},
     handlers::UPLOAD_PAGE_QUERY,
-    qr,
+    phone_ca, qr,
     util::{human_size, now_string},
 };
 
@@ -91,6 +91,8 @@ fn render(
         }
     }
 
+    insert_phone_ca_rows(&mut settings, config, network_url.as_deref());
+
     if !settings.is_empty() {
         line(String::new());
         for (label, value) in settings {
@@ -104,6 +106,42 @@ fn render(
     ));
     line(format!("{INDENT}{DIM}{}{RESET}", "─".repeat(48)));
     out
+}
+
+/// With `-T` and a network URL: where phones get the CA, and its fingerprint to compare.
+/// The rows go right under the HTTPS rows they explain.
+fn insert_phone_ca_rows(
+    settings: &mut Vec<(&'static str, String)>,
+    config: &Config,
+    network_url: Option<&str>,
+) {
+    let (Some(local_ca), Some(url)) = (&config.local_ca, network_url) else {
+        return;
+    };
+    let Some(https) = settings.iter().position(|(label, _)| *label == "HTTPS") else {
+        return;
+    };
+    let after = settings[https + 1..]
+        .iter()
+        .take_while(|(label, _)| label.is_empty())
+        .count();
+
+    // 32 bytes as "AB:CD:…": the split lands on a colon, 16 bytes per line.
+    let (first, last) = local_ca.sha256.split_at(local_ca.sha256.len() / 2);
+    let rows = [
+        (
+            "Phone CA",
+            format!(
+                "{CYAN}{url}{}{}{RESET}",
+                config.base_url,
+                &phone_ca::CA_PATH[1..]
+            ),
+        ),
+        ("SHA-256", first.trim_end_matches(':').to_owned()),
+        ("", last.trim_start_matches(':').to_owned()),
+    ];
+    let at = https + 1 + after;
+    settings.splice(at..at, rows);
 }
 
 /// Drops the `\\?\` verbatim prefix Windows adds to canonicalized paths.
@@ -332,6 +370,8 @@ mod tests {
             trust: TrustState::Failed("access denied".to_owned()),
             ca_path: PathBuf::from("rootCA.pem"),
             uncovered: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))],
+            ca_der: Vec::new(),
+            sha256: String::new(),
         });
 
         let rows: Vec<String> = changed_settings(&config)
@@ -344,6 +384,51 @@ mod tests {
                 "HTTPS: on · local CA, not trusted, browsers will warn (access denied)",
                 ": 203.0.113.7 is not a private address, so the certificate does not cover it",
             ]
+        );
+    }
+
+    #[test]
+    fn phone_ca_rows_follow_https_only_with_a_network_url() {
+        let mut config = test_config(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        config.trust = true;
+        config.auth = Some(AuthConfig {
+            username: "me".to_owned(),
+            password: "secret".to_owned(),
+        });
+        config.local_ca = Some(LocalCaStatus {
+            trust: TrustState::Trusted,
+            ca_path: PathBuf::from("rootCA.pem"),
+            uncovered: Vec::new(),
+            ca_der: Vec::new(),
+            sha256: (0u8..32)
+                .map(|byte| format!("{byte:02X}"))
+                .collect::<Vec<_>>()
+                .join(":"),
+        });
+
+        let rows_with = |network_url: Option<&str>| {
+            let mut settings = changed_settings(&config);
+            insert_phone_ca_rows(&mut settings, &config, network_url);
+            settings
+                .into_iter()
+                .map(|(label, value)| plain(&format!("{label}: {value}")))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            rows_with(Some("https://192.168.1.20:8000")),
+            [
+                "Password: required · user me",
+                "HTTPS: on · local CA, trusted by this machine",
+                "Phone CA: https://192.168.1.20:8000/__ihost/ca",
+                "SHA-256: 00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F",
+                ": 10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F",
+            ]
+        );
+        assert!(
+            !rows_with(None)
+                .iter()
+                .any(|row| row.starts_with("Phone CA"))
         );
     }
 
