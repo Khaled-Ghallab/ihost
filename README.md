@@ -81,6 +81,8 @@ Security:
 HTTPS (requires the tls build feature):
       --cert <FILE>          Serve over HTTPS with this certificate (PKCS#12 / .p12)
       --certpass <PASSWORD>  Password for the certificate file
+  -T, --trust                Serve over HTTPS with a certificate this machine trusts: creates a local certificate authority once and adds it to this machine's trusted certificates
+      --untrust              Remove the local certificate authority created by --trust, then exit
 
 Response headers:
       --cors  Allow requests from other origins (Access-Control-Allow-Origin: *)
@@ -146,11 +148,33 @@ Run behind a reverse proxy that strips `/static/` before forwarding:
 ihost --base-url /static/ .
 ```
 
+## Trusted HTTPS with `-T`
+
+```sh
+ihost -T -H ~/Photos
+```
+
+`-T` (`--trust`) serves over HTTPS without a certificate file and without a browser warning on this machine:
+
+1. The first run creates a certificate authority (CA) for this machine only, in `%LOCALAPPDATA%\ihost` (Windows), `~/Library/Application Support/ihost` (macOS) or `~/.local/share/ihost` (Linux). Its private key never leaves the machine.
+2. It adds the CA to the certificates the browser trusts: the current user's store on Windows (Windows asks you to confirm), the login keychain on macOS (asks for your password), and Chrome's store `~/.pki/nssdb` on Linux (needs NSS `certutil`, package `libnss3-tools` or `nss-tools`).
+3. Every run issues a 30-day server certificate in memory for `localhost`, `127.0.0.1`, `::1` and this machine's network address.
+
+The CA can only sign for `localhost`, `.local` and private network addresses (Name Constraints), so even a stolen key cannot impersonate real websites. A public network address is left out of the certificate and the banner says so.
+
+- **Firefox** keeps its own list: import `rootCA.pem` in Settings → Privacy & Security → View Certificates → Authorities, or on Windows/macOS set `security.enterprise_roots.enabled` to `true` in `about:config`.
+- **Phones and other devices** do not trust the CA until `rootCA.pem` is installed on them (iOS: install the profile, then enable it under Settings → General → About → Certificate Trust Settings).
+- **Remove it** with `ihost --untrust`: it takes the CA out of the trust store and deletes its files.
+
+`-T` cannot be combined with `--cert`. Use `--cert` for a real certificate (your own domain, `tailscale cert`, a company CA).
+
 ## HTTPS Example
 
 `--cert` expects a PKCS#12 file such as `.p12` or `.pfx`. PEM files are not accepted directly.
 
 ### 1. Generate a local certificate and `.p12`
+
+In Git Bash on Windows, prefix `openssl req` with `MSYS_NO_PATHCONV=1`, or it turns `/CN=localhost` into a file path.
 
 ```sh
 mkdir -p /tmp/ihost-tls
